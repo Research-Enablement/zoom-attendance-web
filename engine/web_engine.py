@@ -24,12 +24,14 @@ type options) still loads; the missing values get defaults.
 """
 
 import contextlib
+import csv
 import difflib
 import io
 import json
 import os
+import re
 import tempfile
-from datetime import date as _date
+from datetime import date as _date, datetime as _datetime
 
 import pandas as pd
 
@@ -207,22 +209,65 @@ def summary(h):
 
 # ---------------------------------------------------------------- adding a session
 
-def _convert(csv_path, tmp):
-    """Any of the Zoom exports the pipeline knows -> Participants-report shape."""
+_YMD = re.compile(r"(?<!\d)(\d{4})[-_.](\d{1,2})[-_.](\d{1,2})(?!\d)")
+_MDY = re.compile(r"(?<!\d)(\d{1,2})[-_.](\d{1,2})[-_.](\d{4}|\d{2})(?!\d)")
+
+
+def date_from_name(name):
+    """A date written in a file name, like 10-01-26, 10_01_2026 or 2026-10-01 (US month-day order).
+    Returns YYYY-MM-DD only when the name holds exactly one clear date, otherwise None."""
+    found = set()
+    for m in _YMD.finditer(name):
+        found.add((int(m[1]), int(m[2]), int(m[3])))
+    for m in _MDY.finditer(name):
+        year = int(m[3])
+        found.add((year + 2000 if year < 100 else year, int(m[1]), int(m[2])))
+    dates = set()
+    for y, mo, d in found:
+        try:
+            dates.add(_date(y, mo, d).isoformat())
+        except ValueError:
+            pass
+    return dates.pop() if len(dates) == 1 else None
+
+
+def _attendee_list_only(rows):
+    """Zoom's attendee table on its own: names and total minutes, but no join or leave
+    times and no meeting-info block, so the file holds no date."""
+    header = [c.strip() for c in rows[0]]
+    has_blank = any(all(c.strip() == "" for c in row) for row in rows[:10])
+    return ("Name (original name)" in header and "Join time" not in header and not has_blank
+            and not ("Topic" in header and "Host name" in header)
+            and any(c in header for c in ("Total duration (minutes)", "Duration (minutes)")))
+
+
+def _convert(csv_path, tmp, session_date=""):
+    """Any of the Zoom exports the pipeline knows -> Participants-report shape.
+    The attendee-list-only layout needs session_date, since the file has none."""
     with _pipeline_call():
         rows = nz.read_raw_rows(csv_path)
         if not rows:
             raise SystemExit("The file is empty.")
-        shape = nz.detect_shape(rows)
-        header = [c.strip() for c in rows[0]]
-        if shape == "meetinglistdetails" and "Name (original name)" not in header:
-            shape = "two_section"  # a meeting-info block above the participant table, not a meeting list
-        if shape == "meetinglistdetails":
-            out = nz.convert_meetinglistdetails(csv_path)
-        elif shape == "flat_participants":
-            out = nz.convert_flat_participants(csv_path)
+        if _attendee_list_only(rows):
+            # Put the date in a meeting-info block above the table, so the pipeline's
+            # own usage-report converter reads it and estimates join and leave times.
+            start = _datetime.strptime(session_date, "%Y-%m-%d").strftime("%m/%d/%Y 12:00:00 AM")
+            framed = os.path.join(tmp, "with_date.csv")
+            with open(framed, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerows([["Start time"], [start], []] + rows)
+            shape, out = "attendee_list", nz.convert_two_section(framed)
         else:
-            out = nz.convert_two_section(csv_path)
+            shape = nz.detect_shape(rows)
+            header = [c.strip() for c in rows[0]]
+            if shape == "meetinglistdetails" and "Name (original name)" not in header:
+                shape = "two_section"  # a meeting-info block above the participant table, not a meeting list
+            if shape == "meetinglistdetails":
+                out = nz.convert_meetinglistdetails(csv_path)
+            elif shape == "flat_participants":
+                out = nz.convert_flat_participants(csv_path)
+            else:
+                out = nz.convert_two_section(csv_path)
     converted = os.path.join(tmp, "converted.csv")
     out[nz.OUT_COLS].to_csv(converted, index=False)
     approx = int((out["Notes"] == "approximated_from_usage_report").sum())
@@ -253,19 +298,38 @@ def _suggest(name, people_df, limit=3):
     return [pid for _, pid in sorted(scored, reverse=True)[:limit]]
 
 
-def prepare_session(h, csv_path, program, replace=False):
-    """Convert and match. Nothing is added to the history until commit_session."""
+def prepare_session(h, csv_path, program, replace=False, session_date=""):
+    """Convert and match. Nothing is added to the history until commit_session.
+    If the file has no date and its name has no clear one, returns {"needs_date": True}
+    so the page can ask; call again with session_date (YYYY-MM-DD)."""
     t = _type_row(h, program)
     display = os.path.basename(csv_path)
+    date_source = None
+    session_date = (session_date or "").strip()
+    if session_date:
+        try:
+            session_date = _datetime.strptime(session_date, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            raise PipelineError("Type the session date as a full date, like 2026-10-01.") from None
+        date_source = "typed"
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            converted, shape, approx = _convert(csv_path, tmp)
             with _pipeline_call():
-                session_df, session_date = iw.load_raw_session(converted)
+                rows = nz.read_raw_rows(csv_path)
+            if rows and _attendee_list_only(rows) and not session_date:
+                session_date = date_from_name(display) or ""
+                if not session_date:
+                    return {"needs_date": True, "file": display}
+                date_source = "file name"
+            converted, shape, approx = _convert(csv_path, tmp, session_date)
+            with _pipeline_call():
+                session_df, file_date = iw.load_raw_session(converted)
         except PipelineError as e:
             text = str(e).replace(csv_path, display)
             raise PipelineError(f"{display} could not be read: {text} "
                                 "Check that it is one of the Zoom attendance exports listed above.") from None
+    if shape != "attendee_list":
+        session_date, date_source = file_date, None
     if session_date is None:
         raise PipelineError("Could not find a session date in the file's Join time column.")
 
@@ -301,7 +365,7 @@ def prepare_session(h, csv_path, program, replace=False):
     h["_pending"] = {"program": program, "session_date": session_date, "resolved": resolved_df,
                      "people": people_df, "replaced": already, "groups": groups}
     return {
-        "program": program, "session_date": session_date, "replaced": already,
+        "program": program, "session_date": session_date, "date_source": date_source, "replaced": already,
         "shape": shape, "approximated": approx, "rows": len(resolved_df),
         "new_people": [{"id": p["person_id"], "name": p["name"], "email": p["email"]} for p in new_people],
         "unmatched": unmatched,
@@ -543,8 +607,8 @@ def api_update_type(name, new_name, topics, presenters, hidden):
 
 
 @_guard
-def api_prepare(csv_path, program, replace):
-    return _ok(review=prepare_session(_h(), csv_path, program, bool(replace)))
+def api_prepare(csv_path, program, replace, session_date=""):
+    return _ok(review=prepare_session(_h(), csv_path, program, bool(replace), session_date or ""))
 
 
 @_guard

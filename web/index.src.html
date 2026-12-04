@@ -33,9 +33,10 @@
   .step { display: inline-block; background: var(--blue); color: #fff; border-radius: 50%; width: 1.5em;
           height: 1.5em; text-align: center; line-height: 1.5em; font-size: .8rem; margin-right: 6px; }
   label { display: block; font-weight: 600; margin: 12px 0 4px; font-size: .88rem; }
-  input[type=text], input[type=number], select { width: 100%; max-width: 460px; padding: 8px 10px;
+  input[type=text], input[type=number], input[type=date], select { width: 100%; max-width: 460px; padding: 8px 10px;
           border: 1px solid #bbb; border-radius: 6px; font: inherit; background: #fff; }
   input[type=number] { max-width: 120px; }
+  input[type=date] { max-width: 200px; }
   input[type=file] { font: inherit; max-width: 100%; }
   button { font: inherit; font-weight: 600; padding: 9px 16px; border-radius: 6px; border: 1px solid var(--blue);
            background: #fff; color: var(--blue); cursor: pointer; margin: 8px 8px 0 0; }
@@ -144,10 +145,19 @@
     <select id="mtype" disabled></select>
     <label for="csvFile">Zoom attendance file (.csv)</label>
     <input type="file" id="csvFile" accept=".csv" disabled>
-    <p class="hint">Any of these Zoom exports works: the Participants report (best: real join and leave times), the Usage report, or the Meeting list details file. In Zoom: Reports → Usage → pick the meeting → Participants → Export.</p>
+    <p class="hint">Any of these Zoom exports works: the Participants report (best: real join and leave times), the Usage report (with or without its meeting details at the top), or the Meeting list details file. In Zoom: Reports → Usage → pick the meeting → Participants → Export. If the file has no date in it, the page takes the date from the file name (like 10-01-26), or asks you.</p>
     <div class="checks"><label><input type="checkbox" id="replace"> Replace this date if it is already in the history</label></div>
     <div class="row"><button id="readFile" class="primary" disabled>Read file</button></div>
     <div id="addMsg"></div>
+
+    <div id="datePanel" class="panel hidden">
+      <h3>When was this session?</h3>
+      <p id="dateInfo" class="hint"></p>
+      <label for="sessionDate">Session date</label>
+      <input type="date" id="sessionDate">
+      <div class="row"><button id="dateGo" class="primary">Continue</button><button id="dateCancel">Cancel</button></div>
+      <div id="dateMsg"></div>
+    </div>
 
     <div id="review" class="panel hidden">
       <p id="reviewInfo" class="hint"></p>
@@ -221,7 +231,7 @@
 <script type="application/json" id="pyFiles">@@PY_FILES@@</script>
 <script>
 const $ = id => document.getElementById(id);
-let py, api, summary = null, dirty = false, lastPage = null, review = null, choices = {};
+let py, api, summary = null, dirty = false, lastPage = null, review = null, choices = {}, reading = null;
 
 function setStatus(t) { $("status").textContent = t; }
 function msg(el, text, ok) { $(el).innerHTML = ""; if (!text) return;
@@ -279,9 +289,9 @@ function render(s) {
     `<p class="hint">No sessions yet.</p>`;
   $("showDash").disabled = !visible.some(t => t.sessions);
 
-  const canAdd = visible.length > 0 && !review;
-  $("mtype").disabled = $("csvFile").disabled = !visible.length || !!review;
-  $("readFile").disabled = !canAdd;
+  const busy = !!review || !!reading;
+  $("mtype").disabled = $("csvFile").disabled = !visible.length || busy;
+  $("readFile").disabled = !visible.length || busy;
   $("saveHist").disabled = $("mailList").disabled = false;
 }
 
@@ -349,23 +359,47 @@ $("saveSettings").addEventListener("click", () => {
 
 const personLabel = p => `${p.name || "(no name)"} · ${p.email || "no email"} · ${p.id}`;
 
+// Reads the chosen file. date is only given when the file has no date of its own.
+function prepare(date) {
+  const res = call("api_prepare", reading.path, reading.type, reading.replace, date || "").review;
+  if (res.needs_date) {
+    $("dateInfo").textContent = `${reading.name} has no date in it, and its file name has no clear one. Pick the date the session happened.`;
+    $("sessionDate").value = "";
+    $("datePanel").classList.remove("hidden");
+    if (summary) render(summary);
+    $("sessionDate").focus();
+    return;
+  }
+  $("datePanel").classList.add("hidden");
+  openReview(res, reading.name);
+}
+
 $("readFile").addEventListener("click", async () => {
   const f = $("csvFile").files[0], type = $("mtype").value;
   if (!type) return msg("addMsg", "Add a meeting type in step 2 first.", false);
   if (!f) return msg("addMsg", "Choose the Zoom attendance file first.", false);
   try {
-    const csvPath = "/work/" + f.name.replace(/[^\w.\- ]+/g, "_");  // keep the real name, so errors name the file
-    await writeUpload(f, csvPath);
-    openReview(call("api_prepare", csvPath, type, $("replace").checked).review, f.name);
+    const path = "/work/" + f.name.replace(/[^\w.\- ]+/g, "_");  // keep the real name: errors and the date come from it
+    await writeUpload(f, path);
+    reading = { path, type, replace: $("replace").checked, name: f.name };
     msg("addMsg", "");
-  } catch (err) { msg("addMsg", err.message, false); }
+    prepare("");
+  } catch (err) { reading = null; msg("addMsg", err.message, false); }
 });
+$("dateGo").addEventListener("click", () => {
+  if (!$("sessionDate").value) return msg("dateMsg", "Pick a date first.", false);
+  try { msg("dateMsg", ""); prepare($("sessionDate").value); }
+  catch (err) { msg("dateMsg", err.message, false); }
+});
+$("dateCancel").addEventListener("click", () => { closeReview(); msg("addMsg", "Cancelled. Nothing was added.", true); });
 
 function openReview(r, fileName) {
   review = r; choices = {};
   const kind = { flat_participants: "Participants report", two_section: "Participants or Usage report",
-                 meetinglistdetails: "Meeting list details" }[r.shape] || r.shape;
+                 meetinglistdetails: "Meeting list details", attendee_list: "attendee list without times" }[r.shape] || r.shape;
   let info = `${fileName} (${kind}): ${r.program}, ${r.session_date}, ${r.rows} rows.`;
+  if (r.date_source === "file name") info += ` The date was taken from the file name. If it is wrong, click Cancel, fix the date in the file name, and read it again.`;
+  if (r.date_source === "typed") info += " The date is the one you picked.";
   if (r.replaced) info += " This replaces the session already saved for that date.";
   if (r.approximated) info += ` This file has no real join and leave times, so they were estimated from each person's total time (${r.approximated} rows). Minutes in session are still exact.`;
   $("reviewInfo").textContent = info;
@@ -411,8 +445,8 @@ function openReview(r, fileName) {
 }
 
 function closeReview() {
-  review = null; choices = {};
-  $("review").classList.add("hidden");
+  review = null; choices = {}; reading = null;
+  $("review").classList.add("hidden"); $("datePanel").classList.add("hidden");
   $("csvFile").value = ""; $("replace").checked = false; $("replace").disabled = false;
   if (summary) render(summary);
 }
@@ -473,7 +507,7 @@ $("saveSession").addEventListener("click", () => {
     const res = call("api_commit", JSON.stringify({ match: choices, details, topic: $("topic").value,
                                                      presenter: $("presenter").value, length: $("length").value }));
     const r = res.report;
-    review = null; closeReview(); render(res.summary); markDirty(true);
+    closeReview(); render(res.summary); markDirty(true);
     let text = `${r.replaced ? "Replaced" : "Saved"} ${r.program}, ${r.session_date}: ${r.attendees} attendees, ${r.avg_minutes} min average.`;
     if (r.notes.length) text += "\n" + r.notes.join("\n");
     msg("addMsg", text, true); track("session_saved");
