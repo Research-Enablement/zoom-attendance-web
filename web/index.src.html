@@ -37,6 +37,9 @@
           border: 1px solid #bbb; border-radius: 6px; font: inherit; background: #fff; }
   input[type=number] { max-width: 120px; }
   input[type=date] { max-width: 200px; }
+  td input[type=number] { max-width: 90px; padding: 6px 8px; }
+  td input[type=date] { padding: 6px 8px; }
+  .files { margin: 6px 0 0; padding-left: 18px; font-size: .82rem; color: var(--muted); }
   input[type=file] { font: inherit; max-width: 100%; }
   button { font: inherit; font-weight: 600; padding: 9px 16px; border-radius: 6px; border: 1px solid var(--blue);
            background: #fff; color: var(--blue); cursor: pointer; margin: 8px 8px 0 0; }
@@ -143,31 +146,35 @@
     <h2 id="h3s"><span class="step">3</span>Add a meeting</h2>
     <label for="mtype">Meeting type</label>
     <select id="mtype" disabled></select>
-    <label for="csvFile">Zoom attendance file (.csv)</label>
-    <input type="file" id="csvFile" accept=".csv" disabled>
-    <p class="hint">Any of these Zoom exports works: the Participants report (best: real join and leave times), the Usage report (with or without its meeting details at the top), or the Meeting list details file. In Zoom: Reports → Usage → pick the meeting → Participants → Export. If the file has no date in it, the page takes the date from the file name (like 10-01-26), or asks you.</p>
-    <div class="checks"><label><input type="checkbox" id="replace"> Replace this date if it is already in the history</label></div>
-    <div class="row"><button id="readFile" class="primary" disabled>Read file</button></div>
+    <label for="csvFile">Zoom attendance files (.csv)</label>
+    <input type="file" id="csvFile" accept=".csv" multiple disabled>
+    <p class="hint">You can choose one file or several at once (hold Cmd and click each one). They are all added to the meeting type above, so choose files for one meeting type at a time.</p>
+    <p class="hint">Any of these Zoom exports works: the Participants report (best: real join and leave times), the Usage report (with or without its meeting details at the top), or the Meeting list details file. In Zoom: Reports → Usage → pick the meeting → Participants → Export. If a file has no date in it, the page takes the date from the file name (like 10-01-26), or asks you.</p>
+    <div class="checks"><label><input type="checkbox" id="replace"> Replace any of these dates that are already in the history</label></div>
+    <div class="row"><button id="readFile" class="primary" disabled>Read files</button></div>
     <div id="addMsg"></div>
 
     <div id="datePanel" class="panel hidden">
-      <h3>When was this session?</h3>
-      <p id="dateInfo" class="hint"></p>
-      <label for="sessionDate">Session date</label>
-      <input type="date" id="sessionDate">
+      <h3>When were these sessions?</h3>
+      <p class="hint">These files have no date in them, and their file names have no clear one. Pick the date each session happened.</p>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>File</th><th>Session date</th></tr></thead>
+        <tbody id="dateRows"></tbody>
+      </table></div>
       <div class="row"><button id="dateGo" class="primary">Continue</button><button id="dateCancel">Cancel</button></div>
       <div id="dateMsg"></div>
     </div>
 
     <div id="review" class="panel hidden">
       <p id="reviewInfo" class="hint"></p>
+      <ul id="reviewFiles" class="files"></ul>
 
       <div id="matchBox">
         <h3>Match these attendees <span id="matchCount" class="state"></span></h3>
-        <p class="hint">These people joined without an email and with a Zoom name the history has not seen. For each one, pick who it is, or add them as a new person. The Zoom name is remembered, so next time they match on their own.</p>
+        <p class="hint">These people joined without an email and with a Zoom name the history has not seen. For each one, pick who it is, or add them as a new person. Someone who was in several of these sessions is listed once. The Zoom name is remembered, so next time they match on their own.</p>
         <datalist id="peopleList"></datalist>
         <div class="tbl-wrap"><table>
-          <thead><tr><th>Zoom name</th><th>Minutes</th><th>Who is it?</th><th></th></tr></thead>
+          <thead><tr><th>Zoom name</th><th>Sessions</th><th>Minutes</th><th>Who is it?</th><th></th></tr></thead>
           <tbody id="matchRows"></tbody>
         </table></div>
       </div>
@@ -183,12 +190,13 @@
       </details>
 
       <h3>Session details</h3>
-      <div id="topicField"><label for="topic">Topic</label><input type="text" id="topic"></div>
-      <div id="presenterField"><label for="presenter">Presenter(s), separated by commas</label><input type="text" id="presenter"></div>
-      <label for="length">How long was the meeting, in minutes?</label>
-      <input type="number" id="length" min="1" step="1">
-      <p class="hint">Used to decide who stayed for most of the session. For 60 minutes, that is 50 minutes or more.</p>
-      <div class="row"><button id="saveSession" class="primary">Save session</button><button id="cancelSession">Cancel</button></div>
+      <p class="hint">One row per session. The length is how long the meeting was, in minutes: it decides who stayed for most of the session (for 60 minutes, that is 50 minutes or more). Separate several presenters with commas.</p>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Date</th><th class="col-topic">Topic</th><th class="col-presenter">Presenter(s)</th><th>Length (min)</th></tr></thead>
+        <tbody id="sessionRows"></tbody>
+      </table></div>
+      <p class="hint">All of these sessions are saved together, or none of them are.</p>
+      <div class="row"><button id="saveSession" class="primary">Save sessions</button><button id="cancelSession">Cancel</button></div>
       <div id="reviewMsg"></div>
     </div>
   </section>
@@ -232,6 +240,7 @@
 <script>
 const $ = id => document.getElementById(id);
 let py, api, summary = null, dirty = false, lastPage = null, review = null, choices = {}, reading = null;
+// reading: the files chosen in step 3 while they are being read; review: what came back, while matching
 
 function setStatus(t) { $("status").textContent = t; }
 function msg(el, text, ok) { $(el).innerHTML = ""; if (!text) return;
@@ -359,50 +368,67 @@ $("saveSettings").addEventListener("click", () => {
 
 const personLabel = p => `${p.name || "(no name)"} · ${p.email || "no email"} · ${p.id}`;
 
-// Reads the chosen file. date is only given when the file has no date of its own.
-function prepare(date) {
-  const res = call("api_prepare", reading.path, reading.type, reading.replace, date || "").review;
-  if (res.needs_date) {
-    $("dateInfo").textContent = `${reading.name} has no date in it, and its file name has no clear one. Pick the date the session happened.`;
-    $("sessionDate").value = "";
+// Reads the chosen files. dates only holds files the page had to ask about.
+function prepare() {
+  const items = reading.files.map(f => ({ path: f.path, name: f.name, date: reading.dates[f.name] || "" }));
+  const res = call("api_prepare", JSON.stringify(items), reading.type, reading.replace).review;
+  if (res.needs_dates) {
+    $("dateRows").innerHTML = res.needs_dates.map((name, i) =>
+      `<tr><td>${esc(name)}</td><td><input type="date" class="fdate" data-name="${esc(name)}" aria-label="Date for ${esc(name)}" value="${esc(reading.dates[name] || "")}"></td></tr>`).join("");
     $("datePanel").classList.remove("hidden");
     if (summary) render(summary);
-    $("sessionDate").focus();
+    const first = document.querySelector(".fdate"); if (first) first.focus();
     return;
   }
   $("datePanel").classList.add("hidden");
-  openReview(res, reading.name);
+  openReview(res);
 }
 
 $("readFile").addEventListener("click", async () => {
-  const f = $("csvFile").files[0], type = $("mtype").value;
+  const picked = [...$("csvFile").files], type = $("mtype").value;
   if (!type) return msg("addMsg", "Add a meeting type in step 2 first.", false);
-  if (!f) return msg("addMsg", "Choose the Zoom attendance file first.", false);
+  if (!picked.length) return msg("addMsg", "Choose the Zoom attendance files first.", false);
   try {
-    const path = "/work/" + f.name.replace(/[^\w.\- ]+/g, "_");  // keep the real name: errors and the date come from it
-    await writeUpload(f, path);
-    reading = { path, type, replace: $("replace").checked, name: f.name };
+    const files = [];
+    for (const [i, f] of picked.entries()) {
+      const path = `/work/upload_${i}.csv`;  // the real name travels separately: errors and dates come from it
+      await writeUpload(f, path);
+      files.push({ path, name: f.name });
+    }
+    reading = { files, type, replace: $("replace").checked, dates: {} };
     msg("addMsg", "");
-    prepare("");
-  } catch (err) { reading = null; msg("addMsg", err.message, false); }
+    prepare();
+  } catch (err) { reading = null; if (summary) render(summary); msg("addMsg", err.message, false); }
 });
 $("dateGo").addEventListener("click", () => {
-  if (!$("sessionDate").value) return msg("dateMsg", "Pick a date first.", false);
-  try { msg("dateMsg", ""); prepare($("sessionDate").value); }
+  const inputs = [...document.querySelectorAll(".fdate")];
+  if (inputs.some(i => !i.value)) return msg("dateMsg", "Pick a date for every file first.", false);
+  inputs.forEach(i => { reading.dates[i.dataset.name] = i.value; });
+  try { msg("dateMsg", ""); prepare(); }
   catch (err) { msg("dateMsg", err.message, false); }
 });
 $("dateCancel").addEventListener("click", () => { closeReview(); msg("addMsg", "Cancelled. Nothing was added.", true); });
 
-function openReview(r, fileName) {
+const KINDS = { flat_participants: "Participants report", two_section: "Participants or Usage report",
+                meetinglistdetails: "Meeting list details", attendee_list: "attendee list without times" };
+
+function openReview(r) {
   review = r; choices = {};
-  const kind = { flat_participants: "Participants report", two_section: "Participants or Usage report",
-                 meetinglistdetails: "Meeting list details", attendee_list: "attendee list without times" }[r.shape] || r.shape;
-  let info = `${fileName} (${kind}): ${r.program}, ${r.session_date}, ${r.rows} rows.`;
-  if (r.date_source === "file name") info += ` The date was taken from the file name. If it is wrong, click Cancel, fix the date in the file name, and read it again.`;
-  if (r.date_source === "typed") info += " The date is the one you picked.";
-  if (r.replaced) info += " This replaces the session already saved for that date.";
-  if (r.approximated) info += ` This file has no real join and leave times, so they were estimated from each person's total time (${r.approximated} rows). Minutes in session are still exact.`;
+  const n = r.sessions.length;
+  let info = `${r.program}: ${n} session${n > 1 ? "s" : ""}.`;
+  if (r.sessions.some(x => x.date_source === "file name"))
+    info += " Dates marked \"from file name\" were read from the file name. If one is wrong, click Cancel, fix the file name, and read the files again.";
+  if (r.sessions.some(x => x.approximated))
+    info += " Files marked \"times estimated\" have no real join and leave times, so they were estimated from each person's total time. Minutes in session are still exact.";
   $("reviewInfo").textContent = info;
+  $("reviewFiles").innerHTML = r.sessions.map(x => {
+    const notes = [KINDS[x.shape] || x.shape, `${x.rows} row${x.rows === 1 ? "" : "s"}`];
+    if (x.date_source === "file name") notes.push("date from file name");
+    if (x.date_source === "typed") notes.push("date you picked");
+    if (x.approximated) notes.push("times estimated");
+    if (x.replaced) notes.push("replaces the saved session");
+    return `<li><strong>${esc(x.date)}</strong> · ${esc(x.file)} (${esc(notes.join(", "))})</li>`;
+  }).join("");
 
   $("peopleList").innerHTML = r.people.map(p => `<option value="${esc(personLabel(p))}">`).join("");
   $("matchBox").classList.toggle("hidden", !r.unmatched.length);
@@ -410,7 +436,7 @@ function openReview(r, fileName) {
     const sugg = u.suggestions.map(id => r.people.find(p => p.id === id)).filter(Boolean)
       .map(p => `<button type="button" class="chip" data-i="${i}" data-pick="${esc(p.id)}">${esc(p.name)}?</button>`).join("");
     return `<tr data-i="${i}">
-      <td>${esc(u.key)}</td><td>${u.minutes}</td>
+      <td>${esc(u.key)}</td><td>${u.dates.map(esc).join("<br>")}</td><td>${u.minutes}</td>
       <td><div class="pickbox" data-pickbox="${i}">
           <input type="text" list="peopleList" class="who" data-i="${i}" aria-label="Who is ${esc(u.key)}?" placeholder="Start typing a name or email">
           ${sugg ? `<div>${sugg}</div>` : ""}
@@ -434,9 +460,14 @@ function openReview(r, fileName) {
     <td><select class="pstatus" data-id="${esc(p.id)}" aria-label="Status for ${esc(p.name)}"><option value=""></option>${
       r.statuses.map(s => `<option>${esc(s)}</option>`).join("")}</select></td></tr>`).join("");
 
-  $("topicField").classList.toggle("hidden", !r.asks.topic);
-  $("presenterField").classList.toggle("hidden", !r.asks.presenter);
-  $("topic").value = r.defaults.topic; $("presenter").value = r.defaults.presenter; $("length").value = r.defaults.length;
+  document.querySelectorAll(".col-topic").forEach(el => el.classList.toggle("hidden", !r.asks.topic));
+  document.querySelectorAll(".col-presenter").forEach(el => el.classList.toggle("hidden", !r.asks.presenter));
+  $("sessionRows").innerHTML = r.sessions.map((x, i) => `<tr>
+    <td>${esc(x.date)}</td>
+    <td class="${r.asks.topic ? "" : "hidden"}"><input type="text" class="stopic" data-i="${i}" aria-label="Topic for ${esc(x.date)}" value="${esc(x.defaults.topic)}"></td>
+    <td class="${r.asks.presenter ? "" : "hidden"}"><input type="text" class="spresenter" data-i="${i}" aria-label="Presenters for ${esc(x.date)}" value="${esc(x.defaults.presenter)}"></td>
+    <td><input type="number" min="1" step="1" class="slength" data-i="${i}" aria-label="Length in minutes for ${esc(x.date)}" value="${esc(x.defaults.length)}"></td></tr>`).join("");
+
   msg("reviewMsg", "");
   $("review").classList.remove("hidden");
   $("mtype").disabled = $("csvFile").disabled = $("readFile").disabled = $("replace").disabled = true;
@@ -474,8 +505,9 @@ function updateMatchState() {
   });
   $("matchCount").className = "state " + (open ? "open" : "done");
   $("matchCount").textContent = review.unmatched.length ? (open ? `(${open} still to match)` : "(all matched)") : "";
+  const label = review.sessions.length > 1 ? `Save ${review.sessions.length} sessions` : "Save session";
   $("saveSession").disabled = open > 0;
-  $("saveSession").textContent = open ? `Save session (${open} still to match)` : "Save session";
+  $("saveSession").textContent = open ? `${label} (${open} still to match)` : label;
 }
 
 $("matchRows").addEventListener("input", updateMatchState);
@@ -503,15 +535,21 @@ $("saveSession").addEventListener("click", () => {
     const department = tr.querySelector(".pdept").value.trim(), status = tr.querySelector(".pstatus").value;
     if (department || status) details[id] = { department, status };
   });
+  const sessions = review.sessions.map((_, i) => ({
+    topic: (document.querySelector(`.stopic[data-i="${i}"]`) || {}).value || "",
+    presenter: (document.querySelector(`.spresenter[data-i="${i}"]`) || {}).value || "",
+    length: document.querySelector(`.slength[data-i="${i}"]`).value }));
   try {
-    const res = call("api_commit", JSON.stringify({ match: choices, details, topic: $("topic").value,
-                                                     presenter: $("presenter").value, length: $("length").value }));
+    const res = call("api_commit", JSON.stringify({ match: choices, details, sessions }));
     const r = res.report;
     closeReview(); render(res.summary); markDirty(true);
-    let text = `${r.replaced ? "Replaced" : "Saved"} ${r.program}, ${r.session_date}: ${r.attendees} attendees, ${r.avg_minutes} min average.`;
+    const lines = r.sessions.map(x => `${x.replaced ? "Replaced" : "Saved"} ${x.date}: ${x.attendees} attendees, ${x.avg_minutes} min average.`);
+    let text = `${r.program}\n` + lines.join("\n");
     if (r.notes.length) text += "\n" + r.notes.join("\n");
-    msg("addMsg", text, true); track("session_saved");
-    showPage(call("api_session_page", r.program, r.session_date).html, `session_${slug(r.program)}_${r.session_date}.html`);
+    msg("addMsg", text, true);
+    r.sessions.forEach(() => track("session_saved"));
+    const last = r.sessions[r.sessions.length - 1].date;  // show the latest one; the rest are in step 4
+    showPage(call("api_session_page", r.program, last).html, `session_${slug(r.program)}_${last}.html`);
     msg("outMsg", "");
   } catch (err) { msg("reviewMsg", err.message, false); }
 });

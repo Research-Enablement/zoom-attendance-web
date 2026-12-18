@@ -7,9 +7,9 @@ called as-is. This module only keeps the history workbook in memory, hands
 the pipeline the files it expects, and turns its sys.exit() errors into
 readable messages.
 
-Adding a session takes two calls, so a person can match attendees in between:
-    prepare_session  convert the Zoom file, match everyone it can, list the rest
-    commit_session   apply the person's choices, compile, add to the history
+Adding sessions takes two calls, so a person can match attendees in between:
+    prepare_batch  convert one or more Zoom files, match everyone it can, list the rest
+    commit_batch   apply the person's choices, compile, add them all to the history
 
 History workbook sheets (one file holds every meeting type):
     settings        key, value (dept_name, title, ...)
@@ -298,86 +298,120 @@ def _suggest(name, people_df, limit=3):
     return [pid for _, pid in sorted(scored, reverse=True)[:limit]]
 
 
-def prepare_session(h, csv_path, program, replace=False, session_date=""):
-    """Convert and match. Nothing is added to the history until commit_session.
-    If the file has no date and its name has no clear one, returns {"needs_date": True}
-    so the page can ask; call again with session_date (YYYY-MM-DD)."""
-    t = _type_row(h, program)
-    display = os.path.basename(csv_path)
+def _load_file(path, name, session_date, tmp):
+    """Read one Zoom file. Returns its rows and date, or None when it has no date
+    and its file name has no clear one (the page then asks)."""
     date_source = None
     session_date = (session_date or "").strip()
     if session_date:
         try:
             session_date = _datetime.strptime(session_date, "%Y-%m-%d").strftime("%Y-%m-%d")
         except ValueError:
-            raise PipelineError("Type the session date as a full date, like 2026-10-01.") from None
+            raise PipelineError(f"Type the date for {name} as a full date, like 2026-10-01.") from None
         date_source = "typed"
-    with tempfile.TemporaryDirectory() as tmp:
-        try:
-            with _pipeline_call():
-                rows = nz.read_raw_rows(csv_path)
-            if rows and _attendee_list_only(rows) and not session_date:
-                session_date = date_from_name(display) or ""
-                if not session_date:
-                    return {"needs_date": True, "file": display}
-                date_source = "file name"
-            converted, shape, approx = _convert(csv_path, tmp, session_date)
-            with _pipeline_call():
-                session_df, file_date = iw.load_raw_session(converted)
-        except PipelineError as e:
-            text = str(e).replace(csv_path, display)
-            raise PipelineError(f"{display} could not be read: {text} "
-                                "Check that it is one of the Zoom attendance exports listed above.") from None
+    try:
+        with _pipeline_call():
+            rows = nz.read_raw_rows(path)
+        if rows and _attendee_list_only(rows) and not session_date:
+            session_date = date_from_name(name) or ""
+            if not session_date:
+                return None
+            date_source = "file name"
+        converted, shape, approx = _convert(path, tempfile.mkdtemp(dir=tmp), session_date)
+        with _pipeline_call():
+            session_df, file_date = iw.load_raw_session(converted)
+    except PipelineError as e:
+        text = str(e).replace(path, name)
+        raise PipelineError(f"{name} could not be read: {text} "
+                            "Check that it is one of the Zoom attendance exports listed above.") from None
     if shape != "attendee_list":
         session_date, date_source = file_date, None
     if session_date is None:
-        raise PipelineError("Could not find a session date in the file's Join time column.")
+        raise PipelineError(f"Could not find a session date in {name}.")
+    return {"file": name, "df": session_df, "date": session_date, "date_source": date_source,
+            "shape": shape, "approximated": approx}
 
+
+def prepare_batch(h, items, program, replace=False):
+    """Convert and match one or more Zoom files for the same meeting type.
+    items: [{"path", "name", "date"}]; date only for files the page asked about.
+    Nothing is added to the history until commit_batch. If some files have no date,
+    returns {"needs_dates": [file names]} so the page can ask."""
+    t = _type_row(h, program)
+    if not items:
+        raise PipelineError("Choose at least one Zoom file.")
+    loaded, missing = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        for it in items:
+            r = _load_file(it["path"], it.get("name") or os.path.basename(it["path"]), it.get("date", ""), tmp)
+            if r is None:
+                missing.append(it.get("name") or os.path.basename(it["path"]))
+            else:
+                loaded.append(r)
+    if missing:
+        return {"needs_dates": missing}
+    loaded.sort(key=lambda r: r["date"])
+
+    dates = [r["date"] for r in loaded]
+    twice = sorted({d for d in dates if dates.count(d) > 1})
+    if twice:
+        names = [r["file"] for r in loaded if r["date"] in twice]
+        raise PipelineError(f"These files are for the same date ({', '.join(twice)}): {', '.join(names)}. "
+                            "Leave one of them out and read the files again.")
     log = h["attendance_log"]
-    already = bool(((log["program"] == program) & (log["session_date"] == session_date)).any())
+    existing = set(log.loc[log["program"] == program, "session_date"])
+    already = [d for d in dates if d in existing]
     if already and not replace:
-        raise PipelineError(f"{program} already has a session on {session_date}. "
-                            "Tick 'Replace' to load this file over it.")
+        raise PipelineError(f"{program} already has a session on {', '.join(already)}. "
+                            "Tick 'Replace' to load these files over them.")
 
+    # Match file by file, carrying new people forward, so someone in several files
+    # gets one ID and is asked about once.
     people_df = iw.assign_ids_to_people_db(h["people_db"])
-    notes = []
-    with _pipeline_call():
-        resolved_df, new_people = iw.resolve_session(session_df, people_df, h["name_aliases"], notes)
-    if new_people:
-        people_df = pd.concat([people_df, pd.DataFrame(new_people)], ignore_index=True)
-    resolved_df = resolved_df.reset_index(drop=True)
-
-    # One question per distinct Zoom name (someone who reconnected shows up on several rows).
-    groups = {}
-    for idx, row in resolved_df[resolved_df["person_id"].str.strip() == ""].iterrows():
-        name = row["Name (original name)"].strip()
-        key = name if name else f"(blank name, row {idx + 1})"
-        g = groups.setdefault(key, {"key": key, "zoom_name": name, "rows": [], "minutes": 0.0})
-        g["rows"].append(int(idx))
-        g["minutes"] += float(row["Total duration (minutes)"])
+    new_people_all, groups = [], {}
+    for fi, r in enumerate(loaded):
+        with _pipeline_call():
+            resolved, new_people = iw.resolve_session(r["df"], people_df, h["name_aliases"], [])
+        if new_people:
+            people_df = pd.concat([people_df, pd.DataFrame(new_people)], ignore_index=True)
+            new_people_all += new_people
+        r["resolved"] = resolved.reset_index(drop=True)
+        for idx, row in r["resolved"][r["resolved"]["person_id"].str.strip() == ""].iterrows():
+            name = row["Name (original name)"].strip()
+            key = name if name else f"(blank name, {r['file']} row {idx + 1})"
+            g = groups.setdefault(key, {"key": key, "zoom_name": name, "rows": [], "minutes": 0.0, "dates": []})
+            g["rows"].append([fi, int(idx)])
+            g["minutes"] += float(row["Total duration (minutes)"])
+            if r["date"] not in g["dates"]:
+                g["dates"].append(r["date"])
     unmatched = [{**g, "minutes": round(g["minutes"], 1), "suggestions": _suggest(g["zoom_name"], people_df)}
                  for g in groups.values()]
 
     topics = h["sessions"]
-    prior = topics[(topics["program"] == program) & (topics["session_date"] == session_date)]
-    prior = prior.iloc[0] if not prior.empty else None
+    sessions = []
+    for r in loaded:
+        prior = topics[(topics["program"] == program) & (topics["session_date"] == r["date"])]
+        prior = prior.iloc[0] if not prior.empty else None
+        sessions.append({
+            "file": r["file"], "date": r["date"], "date_source": r["date_source"], "shape": r["shape"],
+            "approximated": r["approximated"], "rows": len(r["resolved"]), "replaced": r["date"] in existing,
+            "defaults": {"topic": prior["topic"] if prior is not None else "",
+                         "presenter": prior["presenter"] if prior is not None else "",
+                         "length": (prior["length_minutes"] if prior is not None and prior["length_minutes"]
+                                    else str(t["length"]))}})
 
-    h["_pending"] = {"program": program, "session_date": session_date, "resolved": resolved_df,
-                     "people": people_df, "replaced": already, "groups": groups}
+    h["_pending"] = {"program": program, "people": people_df, "groups": groups,
+                     "sessions": [{"date": r["date"], "resolved": r["resolved"], "replaced": r["date"] in existing}
+                                  for r in loaded]}
     return {
-        "program": program, "session_date": session_date, "date_source": date_source, "replaced": already,
-        "shape": shape, "approximated": approx, "rows": len(resolved_df),
-        "new_people": [{"id": p["person_id"], "name": p["name"], "email": p["email"]} for p in new_people],
+        "program": program, "sessions": sessions,
+        "new_people": [{"id": p["person_id"], "name": p["name"], "email": p["email"]} for p in new_people_all],
         "unmatched": unmatched,
         "people": _people_choices(people_df),
         "departments": sorted((set(h["dept_to_parent"]["department"]) | set(people_df["department"])) - {""},
                               key=str.lower),
         "statuses": sorted((set(STATUSES) | set(people_df["status"])) - {""}),
         "asks": {"topic": _flag(t["topics"], True), "presenter": _flag(t["presenters"], True)},
-        "defaults": {"topic": prior["topic"] if prior is not None else "",
-                     "presenter": prior["presenter"] if prior is not None else "",
-                     "length": (prior["length_minutes"] if prior is not None and prior["length_minutes"]
-                                else str(t["length"]))},
     }
 
 
@@ -385,15 +419,17 @@ def cancel_session(h):
     h.pop("_pending", None)
 
 
-def commit_session(h, choices):
+def commit_batch(h, choices):
     """choices: {"match": {group key: person_id or {"new": {name, department, status}}},
                  "details": {person_id: {department, status}}  (optional, for new people),
-                 "topic", "presenter", "length"}"""
+                 "sessions": [{"topic", "presenter", "length"}, ...] in the order prepare_batch gave}
+    All the files are saved together, or none of them."""
     p = h.get("_pending")
     if not p:
-        raise PipelineError("Read a Zoom file first.")
-    program, session_date = p["program"], p["session_date"]
-    resolved, people_df = p["resolved"].copy(), p["people"].copy()
+        raise PipelineError("Read the Zoom files first.")
+    program = p["program"]
+    batch = [{**s, "resolved": s["resolved"].copy()} for s in p["sessions"]]
+    people_df = p["people"].copy()
     match = choices.get("match", {})
 
     missing = [k for k in p["groups"] if not match.get(k)]
@@ -420,8 +456,8 @@ def commit_session(h, choices):
             pid = str(choice).strip()
             if pid not in known_ids:
                 raise PipelineError(f"'{key}' was matched to {pid}, who is not in the people list.")
-        for idx in p["groups"][key]["rows"]:
-            resolved.at[idx, "person_id"] = pid
+        for fi, idx in p["groups"][key]["rows"]:
+            batch[fi]["resolved"].at[idx, "person_id"] = pid
 
     for pid, info in (choices.get("details") or {}).items():
         rows = people_df.index[people_df["person_id"] == pid]
@@ -430,55 +466,69 @@ def commit_session(h, choices):
             if value and len(rows):
                 people_df.loc[rows, col] = value
 
-    length = str(choices.get("length", "")).strip()
-    if not length.isdigit() or int(length) <= 0:
-        raise PipelineError("Type the meeting length as a whole number of minutes, like 60.")
+    details = choices.get("sessions") or []
+    if len(details) != len(batch):
+        raise PipelineError("Fill in the details for every session.")
+    for s, d in zip(batch, details):
+        length = str(d.get("length", "")).strip()
+        if not length.isdigit() or int(length) <= 0:
+            raise PipelineError(f"Type the meeting length for {s['date']} as a whole number of minutes, like 60.")
+        s["length"] = length
 
     qc = rw.QCReport()
     alias_df = h["name_aliases"]
+    results = []
     with tempfile.TemporaryDirectory() as tmp:
         cleanup = os.path.join(tmp, "cleanup.xlsx")
         with pd.ExcelWriter(cleanup, engine="openpyxl") as writer:
             people_df.to_excel(writer, sheet_name="people_db", index=False)
             h["dept_to_parent"].to_excel(writer, sheet_name="dept_to_parent", index=False)
             alias_df.to_excel(writer, sheet_name="name_aliases", index=False)
-            resolved.to_excel(writer, sheet_name=session_date, index=False)
+            for s in batch:
+                s["resolved"].to_excel(writer, sheet_name=s["date"], index=False)
         xl = pd.ExcelFile(cleanup)
         with _pipeline_call():
             people_df = rw.load_people_db(xl, qc)
             rw.load_dept_to_parent(xl, qc)
-            attendance, metrics = rw.process_session(xl, session_date, set(people_df["person_id"]), qc)
-            raw = xl.parse(session_date, dtype=str).fillna("")
-            alias_df = rw.harvest_new_aliases({session_date: raw}, people_df, alias_df, qc)
+            raws = {}
+            for s in batch:
+                attendance, metrics = rw.process_session(xl, s["date"], set(people_df["person_id"]), qc)
+                results.append((s, attendance, metrics))
+                raws[s["date"]] = xl.parse(s["date"], dtype=str).fillna("")
+            alias_df = rw.harvest_new_aliases(raws, people_df, alias_df, qc)
 
     blocking = [title for title, _ in qc.sections if not any(k in title.lower() for k in NOTE_ONLY)]
-    if blocking or attendance is None:
-        raise PipelineError("The session was not saved because of these problems:\n" + qc.render())
+    if blocking or any(a is None for _, a, _ in results):
+        raise PipelineError("Nothing was saved because of these problems:\n" + qc.render())
 
-    attendance = attendance.rename(columns={"Name (original name)": "name", "Email": "email"})
-    attendance["program"] = program
+    dates = [s["date"] for s in batch]
     log = h["attendance_log"]
-    same = (log["program"] == program) & (log["session_date"] == session_date)
-    log = pd.concat([log[~same], attendance[LOG_COLS]], ignore_index=True)
+    keep = ~((log["program"] == program) & log["session_date"].isin(dates))
+    new_rows = []
+    for _, attendance, _ in results:
+        attendance = attendance.rename(columns={"Name (original name)": "name", "Email": "email"})
+        attendance["program"] = program
+        new_rows.append(attendance[LOG_COLS])
+    log = pd.concat([log[keep]] + new_rows, ignore_index=True)
     # concat onto an empty frame leaves an object column in older pandas (Pyodide)
     log["total_minutes"] = pd.to_numeric(log["total_minutes"], errors="coerce").fillna(0)
     h["attendance_log"], h["people_db"], h["name_aliases"] = log, people_df, alias_df
 
     t = _type_row(h, program)
     topics = h["sessions"]
-    same = (topics["program"] == program) & (topics["session_date"] == session_date)
-    row = {"program": program, "session_date": session_date,
-           "topic": str(choices.get("topic", "")).strip() if _flag(t["topics"], True) else "",
-           "presenter": str(choices.get("presenter", "")).strip() if _flag(t["presenters"], True) else "",
-           "length_minutes": length}
-    h["sessions"] = pd.concat([topics[~same], pd.DataFrame([row])], ignore_index=True)
-    h["meeting_types"].at[_type_index(h, program), "length"] = length
+    keep = ~((topics["program"] == program) & topics["session_date"].isin(dates))
+    rows = [{"program": program, "session_date": s["date"],
+             "topic": str(d.get("topic", "")).strip() if _flag(t["topics"], True) else "",
+             "presenter": str(d.get("presenter", "")).strip() if _flag(t["presenters"], True) else "",
+             "length_minutes": s["length"]} for s, d in zip(batch, details)]
+    h["sessions"] = pd.concat([topics[keep], pd.DataFrame(rows)], ignore_index=True)
+    h["meeting_types"].at[_type_index(h, program), "length"] = batch[-1]["length"]  # the latest session's
     h.pop("_pending", None)
 
     notes = [f"{title} ({len(items)}): {', '.join(items)}" for title, items in qc.sections]
-    return {"program": program, "session_date": session_date, "replaced": p["replaced"],
-            "attendees": metrics["total_attendees"], "avg_minutes": metrics["avg_duration_minutes"],
-            "notes": notes}
+    return {"program": program, "notes": notes,
+            "sessions": [{"date": s["date"], "replaced": s["replaced"], "attendees": m["total_attendees"],
+                          "avg_minutes": m["avg_duration_minutes"]} for s, _, m in results]}
 
 
 # ---------------------------------------------------------------- pages
@@ -607,8 +657,8 @@ def api_update_type(name, new_name, topics, presenters, hidden):
 
 
 @_guard
-def api_prepare(csv_path, program, replace, session_date=""):
-    return _ok(review=prepare_session(_h(), csv_path, program, bool(replace), session_date or ""))
+def api_prepare(items_json, program, replace):
+    return _ok(review=prepare_batch(_h(), json.loads(items_json), program, bool(replace)))
 
 
 @_guard
@@ -619,7 +669,7 @@ def api_cancel():
 
 @_guard
 def api_commit(choices_json):
-    report = commit_session(_h(), json.loads(choices_json))
+    report = commit_batch(_h(), json.loads(choices_json))
     return _ok(report=report, summary=summary(_h()))
 
 
